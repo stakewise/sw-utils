@@ -22,7 +22,7 @@ from sw_utils.ipfs import (
     _dump_json,
     _verify_uploaded_cid,
 )
-from sw_utils.vendor.ipfs_unixfs import _encode_varint, compute_cid
+from sw_utils.ipfs_unixfs import _encode_varint, compute_cid
 
 FIXTURES_DIR = Path(__file__).parent / 'fixtures'
 

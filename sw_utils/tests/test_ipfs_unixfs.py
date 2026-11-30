@@ -7,11 +7,9 @@ from typing import Callable
 import pytest
 from multiformats import CID, multihash
 
-from sw_utils.vendor.ipfs_unixfs import CarDecodeError, _build_dag, _build_leaf
-from sw_utils.vendor.ipfs_unixfs import (
-    _encode_dag_pb_node as _encode_dag_pb_node_under_test,
-)
-from sw_utils.vendor.ipfs_unixfs import (
+from sw_utils.ipfs_unixfs import CarDecodeError, _build_dag, _build_leaf
+from sw_utils.ipfs_unixfs import _encode_dag_pb_node as _encode_dag_pb_node_under_test
+from sw_utils.ipfs_unixfs import (
     _split_chunks,
     compute_cid,
     decode_car,

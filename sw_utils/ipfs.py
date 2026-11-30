@@ -14,12 +14,7 @@ from multiformats import CID
 from sw_utils.common import urljoin
 from sw_utils.decorators import retry_ipfs_exception
 from sw_utils.exceptions import IpfsException
-from sw_utils.vendor.ipfs_unixfs import (
-    compute_cid,
-    decode_car,
-    is_raw_cid,
-    verify_raw_block,
-)
+from sw_utils.ipfs_unixfs import compute_cid, decode_car, is_raw_cid, verify_raw_block
 
 if TYPE_CHECKING:
     from tenacity import RetryCallState
