@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, AsyncIterator, cast
 
 import aiohttp
@@ -14,7 +15,13 @@ from multiformats import CID
 from sw_utils.common import urljoin
 from sw_utils.decorators import retry_ipfs_exception
 from sw_utils.exceptions import IpfsException
-from sw_utils.vendor.ipfs_unixfs import compute_cid, decode_car
+from sw_utils.vendor.ipfs_unixfs import (
+    CarGatewayError,
+    compute_cid,
+    decode_car,
+    is_raw_cid,
+    verify_raw_block,
+)
 
 if TYPE_CHECKING:
     from tenacity import RetryCallState
@@ -26,6 +33,20 @@ IPFS_DEFAULT_TIMEOUT = 120
 IPFS_DEFAULT_MAX_CONTENT_SIZE = 1024 * 1024 * 1024  # 1 GiB
 
 _GATEWAY_READ_CHUNK_SIZE = 64 * 1024
+
+
+@dataclass(frozen=True)
+class _GatewayFormat:
+    name: str
+    description: str
+
+    @property
+    def media_type(self) -> str:
+        return f'application/vnd.ipld.{self.name}'
+
+
+_CAR_FORMAT = _GatewayFormat(name='car', description='CAR')
+_RAW_FORMAT = _GatewayFormat(name='raw', description='raw block')
 
 
 class BaseUploadClient(ABC):
@@ -488,64 +509,99 @@ class IpfsFetchClient:
                     return await self._http_gateway_fetch_bytes(endpoint, ipfs_hash)
                 return await self._ipfs_fetch_bytes(endpoint, ipfs_hash)
             except Exception as e:
-                logger.warning(repr(e))
+                logger.warning('Failed to fetch %s from endpoint %s: %r', ipfs_hash, endpoint, e)
 
         raise IpfsException(f'Failed to fetch IPFS data at {ipfs_hash}')
 
     async def _http_gateway_fetch_bytes(self, endpoint: str, ipfs_hash: str) -> bytes:
-        url = f"{endpoint.rstrip('/')}/ipfs/{ipfs_hash}"
-        headers = {'Accept': 'application/vnd.ipld.car'}
+        try:
+            cid = CID.decode(ipfs_hash)
+        except Exception as e:
+            raise IpfsException(f'Endpoint {endpoint} was asked for invalid CID {ipfs_hash}') from e
+
+        # A raw-codec CID is a single block: ask for it bare rather than wrapped in a CAR, which
+        # gateways can fail to stream, and verify it by re-hashing. Everything else is a DAG
+        # and needs a CAR.
+        if is_raw_cid(cid):
+            block = await self._download_gateway_response(endpoint, ipfs_hash, _RAW_FORMAT)
+            return _verify_raw_block(endpoint, cid, block)
+
+        car = await self._download_gateway_response(endpoint, ipfs_hash, _CAR_FORMAT)
+        return await self._decode_car(endpoint, ipfs_hash, car)
+
+    async def _download_gateway_response(
+        self, endpoint: str, ipfs_hash: str, response_format: _GatewayFormat
+    ) -> bytes:
+        url = f"{endpoint.rstrip('/')}/ipfs/{ipfs_hash}?format={response_format.name}"
+        headers = {'Accept': response_format.media_type}
+        description = response_format.description
         async with ClientSession(timeout=ClientTimeout(self.timeout)) as session:
-            async with session.get(f'{url}?format=car', headers=headers) as response:
+            async with session.get(url, headers=headers) as response:
                 response.raise_for_status()
                 content_type = response.headers.get('Content-Type', '')
-                if 'application/vnd.ipld.car' not in content_type.lower():
+                if response_format.media_type not in content_type.lower():
                     raise IpfsException(
-                        f'Endpoint {endpoint} did not serve a CAR for {ipfs_hash} '
+                        f'Endpoint {endpoint} did not serve a {description} for {ipfs_hash} '
                         f'(Content-Type: {content_type}); '
-                        'the gateway must support trustless CAR responses'
+                        f'the gateway must support trustless {description} responses'
                     )
                 if (
                     response.content_length is not None
                     and response.content_length > self.max_content_size
                 ):
                     raise IpfsException(
-                        f'Endpoint {endpoint} declared a CAR of {response.content_length} bytes '
-                        f'for {ipfs_hash}, exceeding the limit of {self.max_content_size} bytes'
+                        f'Endpoint {endpoint} declared a {description} of '
+                        f'{response.content_length} bytes for {ipfs_hash}, '
+                        f'exceeding the limit of {self.max_content_size} bytes'
                     )
 
                 # Content-Length may be absent or wrong, so the body is capped while streaming too.
-                car = bytearray()
+                body = bytearray()
                 async for chunk in response.content.iter_chunked(_GATEWAY_READ_CHUNK_SIZE):
-                    car += chunk
-                    if len(car) > self.max_content_size:
+                    body += chunk
+                    if len(body) > self.max_content_size:
                         raise IpfsException(
-                            f'Endpoint {endpoint} sent a CAR exceeding the limit of '
+                            f'Endpoint {endpoint} sent a {description} exceeding the limit of '
                             f'{self.max_content_size} bytes for {ipfs_hash}'
                         )
 
-        return await self._decode_car(ipfs_hash, bytes(car))
+        return bytes(body)
 
-    async def _decode_car(self, ipfs_hash: str, car: bytes) -> bytes:
+    async def _decode_car(self, endpoint: str, ipfs_hash: str, car: bytes) -> bytes:
         # Walks the DAG starting from the requested CID and re-hashes every block on the way,
         # so the returned bytes are exactly the content committed by `ipfs_hash`.
         # Any missing, tampered or truncated block aborts the walk.
         # Output size is capped by `max_content_size`.
         try:
             return decode_car(ipfs_hash, car, max_content_size=self.max_content_size)
+        except CarGatewayError as e:
+            raise IpfsException(
+                f'Endpoint {endpoint} returned a truncated CAR for {ipfs_hash}: {e}'
+            ) from e
         except Exception as e:
-            raise IpfsException(f'CAR verification failed for {ipfs_hash}: {e!r}') from e
+            raise IpfsException(
+                f'CAR verification failed for {ipfs_hash} at endpoint {endpoint}: {e!r}'
+            ) from e
 
     async def _ipfs_fetch_bytes(self, endpoint: str, ipfs_hash: str) -> bytes:
         # The RPC node is not trusted either: export a CAR and verify it like a gateway response.
         with ipfshttpclient.connect(endpoint) as client:
             car = client.dag.export(ipfs_hash, timeout=self.timeout)
 
-        return await self._decode_car(ipfs_hash, car)
+        return await self._decode_car(endpoint, ipfs_hash, car)
 
     async def fetch_json(self, ipfs_hash: str) -> Any:
         """Tries to fetch IPFS hash from different sources."""
         return json.loads(await self.fetch_bytes(ipfs_hash))
+
+
+def _verify_raw_block(endpoint: str, cid: CID, block: bytes) -> bytes:
+    try:
+        return verify_raw_block(cid, block)
+    except Exception as e:
+        raise IpfsException(
+            f'Raw block verification failed for {cid} at endpoint {endpoint}: {e!r}'
+        ) from e
 
 
 def _strip_ipfs_prefix(ipfs_hash: str) -> str:
