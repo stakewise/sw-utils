@@ -22,7 +22,6 @@ a different CID and be rejected by design: Pinata, Filebase and a plain Kubo nod
 on these defaults, and `_verify_uploaded_cid` in `sw_utils/ipfs.py` already relies on that.
 """
 
-import re
 from dataclasses import dataclass, field
 
 from multiformats import CID, multihash
@@ -58,11 +57,10 @@ _UNIXFS_DATA_BLOCKSIZES_FIELD = 4
 # --- decode-side limits ---
 _MAX_DAG_DEPTH = 64
 
-# --- gateway error trailer ---
-# Gateways that fail mid-stream append a plain-text error to the 200 response instead of the
-# remaining blocks, e.g. `\n\n[Gateway Error: CAR stream truncated, response is incomplete]`.
-_GATEWAY_ERROR_TAIL_WINDOW = 1024
-_GATEWAY_ERROR_PATTERN = re.compile(rb'\[Gateway Error: ([ -~]{1,300}?)\]\s*\Z')
+# --- unparseable CAR data shown in errors ---
+_ERROR_SNIPPET_LENGTH = 200
+_PRINTABLE_ASCII_MIN = 0x20
+_PRINTABLE_ASCII_MAX = 0x7E
 
 # --- encode-side defaults (Kubo `ipfs add --cid-version 1`) ---
 _CHUNK_SIZE = 262144
@@ -71,11 +69,6 @@ _MAX_LINKS_PER_NODE = 174
 
 class CarDecodeError(ValueError):
     pass
-
-
-class CarGatewayError(CarDecodeError):
-    """The CAR stream ends with a gateway error message instead of the remaining blocks.
-    `str()` is the gateway message (printable ASCII only, length-capped)."""
 
 
 @dataclass
@@ -118,8 +111,8 @@ class _Node:
     content_size: int
 
 
-def decode_car(cid: str, car: bytes, *, max_content_size: int) -> bytes:
-    root_cid = CID.decode(cid)
+def decode_car(cid: str | CID, car: bytes, *, max_content_size: int) -> bytes:
+    root_cid = CID.decode(cid) if isinstance(cid, str) else cid
     block_index = _index_car_blocks(car)
     root = _open_dag_pb_node(root_cid, block_index, depth=0)
     if isinstance(root, bytes):
@@ -169,21 +162,24 @@ def _index_car_blocks(car: bytes) -> dict[bytes, bytes]:
     # Header contents (version, roots) are ignored: roots are untrusted, we only walk from
     # the requested CID.
     index: dict[bytes, bytes] = {}
-    failed_at = 0
+    pos = 0
+    valid_sections = 0
     try:
         pos = _read_car_header_end(car)
         while pos < len(car):
-            failed_at = pos
-            cid, block, pos = _read_car_section(car, pos)
+            cid, block_start, section_end = _read_car_section(car, pos)
             digest = bytes(cid.digest)
             if digest not in index:  # keep the first block for a duplicated CID
-                index[digest] = block
+                index[digest] = car[block_start:section_end]
+            pos = section_end
+            valid_sections += 1
     except CarDecodeError as e:
-        # Diagnostics only: a recognised trailer changes the error type, never the outcome.
-        message = _find_gateway_error_message(car, failed_at)
-        if message is None:
-            raise
-        raise CarGatewayError(message) from e
+        # Gateways that fail mid-stream may append a plain-text error to a 200 response;
+        # showing the unparseable bytes makes that visible in logs.
+        raise CarDecodeError(
+            f'{e} at offset {pos} after {valid_sections} valid sections; '
+            f'data: {_printable_snippet(car, pos)!r}'
+        ) from e
 
     return index
 
@@ -196,21 +192,22 @@ def _read_car_header_end(car: bytes) -> int:
     return pos
 
 
-def _read_car_section(car: bytes, pos: int) -> tuple[CID, bytes, int]:
+def _read_car_section(car: bytes, pos: int) -> tuple[CID, int, int]:
     section_length, section_start = _read_varint(car, pos)
     section_end = section_start + section_length
     if section_length <= 0 or section_end > len(car):
         raise CarDecodeError('truncated CAR section')
 
     cid, block_start = _decode_binary_cid(car, section_start)
-    return cid, car[block_start:section_end], section_end
+    return cid, block_start, section_end
 
 
-def _find_gateway_error_message(car: bytes, start: int) -> str | None:
-    match = _GATEWAY_ERROR_PATTERN.search(car, max(start, len(car) - _GATEWAY_ERROR_TAIL_WINDOW))
-    if match is None:
-        return None
-    return match.group(1).decode('ascii').strip()
+def _printable_snippet(data: bytes, pos: int) -> str:
+    # Non-printable bytes are masked so untrusted data cannot inject control characters into logs.
+    return ''.join(
+        chr(byte) if _PRINTABLE_ASCII_MIN <= byte <= _PRINTABLE_ASCII_MAX else '.'
+        for byte in data[pos : pos + _ERROR_SNIPPET_LENGTH]
+    )
 
 
 def _get_verified_block(cid: CID, block_index: dict[bytes, bytes]) -> bytes:
@@ -282,7 +279,7 @@ def _parse_unixfs_data(data: bytes) -> _UnixFsData:
 
 
 def _open_dag_pb_node(cid: CID, block_index: dict[bytes, bytes], depth: int) -> bytes | _DagPbFrame:
-    if cid.codec.code == _RAW_CODEC:
+    if is_raw_cid(cid):
         return _get_verified_block(cid, block_index)
     if cid.codec.code != _DAG_PB_CODEC:
         raise CarDecodeError(f'unsupported codec {cid.codec.name} for {cid}')

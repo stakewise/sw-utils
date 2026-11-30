@@ -1,4 +1,5 @@
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator
 from unittest import mock
@@ -7,7 +8,7 @@ import aiohttp
 import pytest
 from aiohttp import ClientResponseError, ClientSession, RequestInfo
 from multidict import CIMultiDict, CIMultiDictProxy
-from multiformats import CID, multihash
+from multiformats import CID
 from yarl import URL
 
 from sw_utils.exceptions import IpfsException
@@ -21,7 +22,7 @@ from sw_utils.ipfs import (
     _dump_json,
     _verify_uploaded_cid,
 )
-from sw_utils.vendor.ipfs_unixfs import compute_cid
+from sw_utils.vendor.ipfs_unixfs import _encode_varint, compute_cid
 
 FIXTURES_DIR = Path(__file__).parent / 'fixtures'
 
@@ -85,7 +86,7 @@ class _FakeGetResponse:
         self,
         body: bytes,
         status: int = 200,
-        content_type: str = 'application/vnd.ipld.car',
+        content_type: str = CAR_CONTENT_TYPE,
         content_length: int | None = -1,
     ) -> None:
         self._body = body
@@ -109,49 +110,41 @@ class _FakeGetResponse:
         return self._body
 
 
-def _raw_response(
-    body: bytes,
-    status: int = 200,
-    content_type: str = RAW_CONTENT_TYPE,
-    content_length: int | None = -1,
-) -> _FakeGetResponse:
-    return _FakeGetResponse(
-        body, status=status, content_type=content_type, content_length=content_length
-    )
+_raw_response = partial(_FakeGetResponse, content_type=RAW_CONTENT_TYPE)
 
 
-def _raw_car(cid: str, content: bytes) -> bytes:
-    # Minimal CARv1 with a placeholder header (decode_car ignores it) and a single raw block.
-    section = bytes(CID.decode(cid)) + content
-    return b'\x01\x00' + bytes([len(section)]) + section
+def _single_block_car(cid: CID, block: bytes) -> bytes:
+    # decode_car ignores the header (roots are untrusted), so a placeholder byte stands in for it.
+    parts = [b'\x00', bytes(cid) + block]
+    return b''.join(_encode_varint(len(part)) + part for part in parts)
 
 
 class TestDecodeCar:
     async def test_valid_car_returns_content(self) -> None:
         client = IpfsFetchClient(ipfs_endpoints=[])
-        data = await client._decode_car(ENDPOINT, SMALL_CID, SMALL_CAR)
+        data = await client._decode_car(CID.decode(SMALL_CID), SMALL_CAR)
         assert data == SMALL_CONTENT
 
     async def test_valid_multi_block_car_returns_content(self) -> None:
         client = IpfsFetchClient(ipfs_endpoints=[])
-        data = await client._decode_car(ENDPOINT, CONFIG_CID, CONFIG_CAR)
+        data = await client._decode_car(CID.decode(CONFIG_CID), CONFIG_CAR)
         assert json.loads(data)['supported_relays'] is not None
 
     async def test_tampered_car_raises(self) -> None:
         client = IpfsFetchClient(ipfs_endpoints=[])
-        with pytest.raises(IpfsException, match=f'CAR verification failed.*{ENDPOINT}'):
-            await client._decode_car(ENDPOINT, SMALL_CID, _tampered(SMALL_CAR))
+        with pytest.raises(IpfsException, match='CAR verification failed'):
+            await client._decode_car(CID.decode(SMALL_CID), _tampered(SMALL_CAR))
 
     async def test_mid_payload_byte_flip_raises(self) -> None:
         # A flip inside a block payload (not the CAR header) must still be caught.
         client = IpfsFetchClient(ipfs_endpoints=[])
-        with pytest.raises(IpfsException, match=f'CAR verification failed.*{ENDPOINT}'):
-            await client._decode_car(ENDPOINT, CONFIG_CID, _tampered_mid(CONFIG_CAR))
+        with pytest.raises(IpfsException, match='CAR verification failed'):
+            await client._decode_car(CID.decode(CONFIG_CID), _tampered_mid(CONFIG_CAR))
 
     async def test_truncated_car_raises(self) -> None:
         client = IpfsFetchClient(ipfs_endpoints=[])
-        with pytest.raises(IpfsException, match=f'CAR verification failed.*{ENDPOINT}'):
-            await client._decode_car(ENDPOINT, CONFIG_CID, _truncated(CONFIG_CAR, 500))
+        with pytest.raises(IpfsException, match='CAR verification failed'):
+            await client._decode_car(CID.decode(CONFIG_CID), _truncated(CONFIG_CAR, 500))
 
 
 class _FakeIpfsRpcClient:
@@ -280,103 +273,137 @@ class TestIpfsFetchClient:
                 await client.fetch_bytes(SMALL_CID)
 
 
-class TestIpfsFetchClientRawCid:
-    async def test_fetch_bytes_returns_verified_raw_block(self) -> None:
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
-        with mock.patch.object(
-            ClientSession, 'get', side_effect=[_raw_response(RAW_CONTENT)]
-        ) as get:
-            data = await client.fetch_bytes(ABC_CID)
+_GATEWAY_FORMAT_PARAMS = 'cid, body, response_format, media_type, wrong_media_type, description'
+_GATEWAY_FORMAT_CASES = [
+    pytest.param(
+        ABC_CID, RAW_CONTENT, 'raw', RAW_CONTENT_TYPE, CAR_CONTENT_TYPE, 'raw block', id='raw'
+    ),
+    pytest.param(SMALL_CID, SMALL_CAR, 'car', CAR_CONTENT_TYPE, RAW_CONTENT_TYPE, 'CAR', id='v0'),
+    pytest.param(
+        DAG_PB_CID_V1, SMALL_CAR, 'car', CAR_CONTENT_TYPE, 'application/json', 'CAR', id='dag-pb-v1'
+    ),
+]
 
-        assert data == RAW_CONTENT
+
+@pytest.mark.parametrize(_GATEWAY_FORMAT_PARAMS, _GATEWAY_FORMAT_CASES)
+class TestIpfsFetchClientGatewayFormat:
+    async def test_requests_format_matching_cid_codec(
+        self,
+        cid: str,
+        body: bytes,
+        response_format: str,
+        media_type: str,
+        wrong_media_type: str,
+        description: str,
+    ) -> None:
+        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
+        response = _FakeGetResponse(body, content_type=media_type)
+        with mock.patch.object(ClientSession, 'get', side_effect=[response]) as get:
+            data = await client.fetch_bytes(cid)
+
+        assert data == (RAW_CONTENT if response_format == 'raw' else SMALL_CONTENT)
         get.assert_called_once_with(
-            f'{ENDPOINT}/ipfs/{ABC_CID}?format=raw', headers={'Accept': RAW_CONTENT_TYPE}
+            f'{ENDPOINT}/ipfs/{cid}?format={response_format}', headers={'Accept': media_type}
         )
 
-    async def test_fetch_bytes_returns_multi_chunk_raw_block(self) -> None:
+    async def test_wrong_content_type_is_rejected(
+        self,
+        cid: str,
+        body: bytes,
+        response_format: str,
+        media_type: str,
+        wrong_media_type: str,
+        description: str,
+    ) -> None:
+        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
+        response = _FakeGetResponse(body, content_type=wrong_media_type)
+        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
+            with pytest.raises(
+                IpfsException, match=f'Endpoint {ENDPOINT} did not serve a {description}'
+            ):
+                await client._http_gateway_fetch_bytes(ENDPOINT, CID.decode(cid))
+
+    async def test_content_type_with_parameters_is_accepted(
+        self,
+        cid: str,
+        body: bytes,
+        response_format: str,
+        media_type: str,
+        wrong_media_type: str,
+        description: str,
+    ) -> None:
+        response = _FakeGetResponse(body, content_type=f'{media_type}; charset=binary')
+        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
+        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
+            assert await client.fetch_bytes(cid)
+
+    async def test_content_length_over_limit_is_rejected(
+        self,
+        cid: str,
+        body: bytes,
+        response_format: str,
+        media_type: str,
+        wrong_media_type: str,
+        description: str,
+    ) -> None:
+        response = _FakeGetResponse(body, content_type=media_type)
+        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], max_content_size=len(body) - 1)
+        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
+            with pytest.raises(
+                IpfsException,
+                match=f'Endpoint {ENDPOINT} declared a {description} of {len(body)} bytes',
+            ):
+                await client._http_gateway_fetch_bytes(ENDPOINT, CID.decode(cid))
+
+    async def test_body_over_limit_without_content_length_is_rejected(
+        self,
+        cid: str,
+        body: bytes,
+        response_format: str,
+        media_type: str,
+        wrong_media_type: str,
+        description: str,
+    ) -> None:
+        response = _FakeGetResponse(body, content_type=media_type, content_length=None)
+        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], max_content_size=len(body) - 1)
+        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
+            with pytest.raises(
+                IpfsException,
+                match=f'Endpoint {ENDPOINT} sent a {description} exceeding the limit',
+            ):
+                await client._http_gateway_fetch_bytes(ENDPOINT, CID.decode(cid))
+
+    async def test_body_at_limit_is_accepted(
+        self,
+        cid: str,
+        body: bytes,
+        response_format: str,
+        media_type: str,
+        wrong_media_type: str,
+        description: str,
+    ) -> None:
+        response = _FakeGetResponse(body, content_type=media_type)
+        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], max_content_size=len(body))
+        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
+            assert await client.fetch_bytes(cid)
+
+
+class TestIpfsFetchClientRawCid:
+    async def test_multi_chunk_block_is_returned(self) -> None:
         content = bytes(range(256)) * 1000  # larger than one gateway read chunk
-        cid = str(CID('base32', 1, 'raw', multihash.digest(content, 'sha2-256')))
         client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
         with mock.patch.object(ClientSession, 'get', side_effect=[_raw_response(content)]):
-            data = await client.fetch_bytes(cid)
+            data = await client.fetch_bytes(str(compute_cid(content)))
 
         assert data == content
 
-    async def test_fetch_bytes_verifies_with_hash_function_of_cid(self) -> None:
-        cid = str(CID('base32', 1, 'raw', multihash.digest(RAW_CONTENT, 'sha2-512')))
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], retry_timeout=0)
-        with mock.patch.object(ClientSession, 'get', side_effect=[_raw_response(RAW_CONTENT)]):
-            assert await client.fetch_bytes(cid) == RAW_CONTENT
-        with mock.patch.object(ClientSession, 'get', side_effect=[_raw_response(b'abd')]):
-            with pytest.raises(IpfsException, match='Failed to fetch IPFS data'):
-                await client.fetch_bytes(cid)
-
-    async def test_fetch_json_parses_raw_block(self) -> None:
-        content = b'{"a": "b"}'
-        cid = str(compute_cid(content))
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
-        with mock.patch.object(ClientSession, 'get', side_effect=[_raw_response(content)]):
-            assert await client.fetch_json(cid) == {'a': 'b'}
-
-    async def test_tampered_raw_block_raises_with_endpoint(self) -> None:
+    async def test_tampered_block_raises(self) -> None:
         client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
         with mock.patch.object(ClientSession, 'get', side_effect=[_raw_response(b'abd')]):
-            with pytest.raises(IpfsException, match=f'Raw block verification failed.*{ENDPOINT}'):
-                await client._http_gateway_fetch_bytes(ENDPOINT, ABC_CID)
+            with pytest.raises(IpfsException, match='Raw block verification failed'):
+                await client._http_gateway_fetch_bytes(ENDPOINT, CID.decode(ABC_CID))
 
-    @pytest.mark.parametrize('body', [b'', b'ab', b'abcd', b'xyz'])
-    async def test_fetch_bytes_rejects_wrong_raw_bytes(self, body: bytes) -> None:
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], retry_timeout=0)
-        with mock.patch.object(ClientSession, 'get', side_effect=[_raw_response(body)]):
-            with pytest.raises(IpfsException, match='Failed to fetch IPFS data'):
-                await client.fetch_bytes(ABC_CID)
-
-    async def test_wrong_content_type_is_rejected_with_endpoint(self) -> None:
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
-        for content_type in (CAR_CONTENT_TYPE, 'application/json', 'text/html'):
-            response = _raw_response(RAW_CONTENT, content_type=content_type)
-            with mock.patch.object(ClientSession, 'get', side_effect=[response]):
-                with pytest.raises(
-                    IpfsException, match=f'Endpoint {ENDPOINT} did not serve a raw block'
-                ):
-                    await client._http_gateway_fetch_bytes(ENDPOINT, ABC_CID)
-
-    async def test_content_type_with_parameters_is_accepted(self) -> None:
-        response = _raw_response(RAW_CONTENT, content_type=f'{RAW_CONTENT_TYPE}; charset=binary')
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
-        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
-            assert await client.fetch_bytes(ABC_CID) == RAW_CONTENT
-
-    async def test_http_error_status_is_rejected(self) -> None:
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], retry_timeout=0)
-        response = _raw_response(RAW_CONTENT, status=502)
-        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
-            with pytest.raises(IpfsException, match='Failed to fetch IPFS data'):
-                await client.fetch_bytes(ABC_CID)
-
-    async def test_content_length_over_limit_is_rejected_with_endpoint(self) -> None:
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], max_content_size=len(RAW_CONTENT) - 1)
-        with mock.patch.object(ClientSession, 'get', side_effect=[_raw_response(RAW_CONTENT)]):
-            with pytest.raises(
-                IpfsException, match=f'Endpoint {ENDPOINT} declared a raw block of 3 bytes'
-            ):
-                await client._http_gateway_fetch_bytes(ENDPOINT, ABC_CID)
-
-    async def test_body_over_limit_without_content_length_is_rejected_with_endpoint(self) -> None:
-        response = _raw_response(RAW_CONTENT, content_length=None)
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], max_content_size=len(RAW_CONTENT) - 1)
-        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
-            with pytest.raises(
-                IpfsException, match=f'Endpoint {ENDPOINT} sent a raw block exceeding the limit'
-            ):
-                await client._http_gateway_fetch_bytes(ENDPOINT, ABC_CID)
-
-    async def test_block_at_limit_is_accepted(self) -> None:
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], max_content_size=len(RAW_CONTENT))
-        with mock.patch.object(ClientSession, 'get', side_effect=[_raw_response(RAW_CONTENT)]):
-            assert await client.fetch_bytes(ABC_CID) == RAW_CONTENT
-
-    async def test_falls_through_to_next_endpoint_and_logs_failing_one(
+    async def test_tampered_block_falls_through_to_next_endpoint_and_logs_failing_one(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         client = IpfsFetchClient(ipfs_endpoints=['https://one', 'https://two'])
@@ -394,15 +421,20 @@ class TestIpfsFetchClientRawCid:
         assert 'https://one' in warnings[0].getMessage()
         assert 'https://two' not in warnings[0].getMessage()
 
-    async def test_invalid_cid_is_rejected_without_request(self) -> None:
+    async def test_base58btc_cid_is_fetched_and_verified(self) -> None:
+        cid = str(CID.decode(ABC_CID).set(base='base58btc'))
+        assert cid.startswith('z')
         client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
-        with mock.patch.object(ClientSession, 'get') as get:
-            with pytest.raises(IpfsException, match=f'Endpoint {ENDPOINT}.*invalid CID'):
-                await client._http_gateway_fetch_bytes(ENDPOINT, 'not-a-cid')
-        get.assert_not_called()
+        with mock.patch.object(
+            ClientSession, 'get', side_effect=[_raw_response(RAW_CONTENT)]
+        ) as get:
+            data = await client.fetch_bytes(cid)
 
-    async def test_rpc_node_still_exports_car_for_raw_cid(self) -> None:
-        car = _raw_car(ABC_CID, RAW_CONTENT)
+        assert data == RAW_CONTENT
+        assert get.call_args.args[0].endswith('?format=raw')
+
+    async def test_rpc_node_exports_car_for_raw_cid(self) -> None:
+        car = _single_block_car(CID.decode(ABC_CID), RAW_CONTENT)
         client = IpfsFetchClient(ipfs_endpoints=['/dns/node/tcp/5001'])
         rpc_client = _FakeIpfsRpcClient(dag_export=car)
         with mock.patch('sw_utils.ipfs.ipfshttpclient.connect', return_value=rpc_client):
@@ -412,89 +444,42 @@ class TestIpfsFetchClientRawCid:
         rpc_client.dag.export.assert_called_once()
 
 
-class TestIpfsFetchClientCarRequest:
-    @pytest.mark.parametrize('cid', [SMALL_CID, DAG_PB_CID_V1])
-    async def test_dag_pb_cid_requests_car(self, cid: str) -> None:
+class TestIpfsFetchClientInvalidHash:
+    @pytest.mark.parametrize('ipfs_hash', ['not-a-cid', 'ipfs://not-a-cid', 'Qm'])
+    async def test_invalid_hash_raises_value_error_without_request_or_retry(
+        self, ipfs_hash: str
+    ) -> None:
+        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])  # default retry_timeout is 120 s
+        with mock.patch.object(ClientSession, 'get') as get:
+            with pytest.raises(ValueError, match='Invalid IPFS hash'):
+                await client.fetch_bytes(ipfs_hash)
+        get.assert_not_called()
+
+    async def test_ipfs_prefix_is_stripped_before_decoding(self) -> None:
         client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
-        with mock.patch.object(
-            ClientSession, 'get', side_effect=[_FakeGetResponse(SMALL_CAR)]
-        ) as get:
-            data = await client.fetch_bytes(cid)
-
-        assert data == SMALL_CONTENT
-        get.assert_called_once_with(
-            f'{ENDPOINT}/ipfs/{cid}?format=car', headers={'Accept': CAR_CONTENT_TYPE}
-        )
-
-    async def test_raw_content_type_is_rejected_for_dag_pb_cid_with_endpoint(self) -> None:
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
-        response = _raw_response(SMALL_CONTENT)
-        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
-            with pytest.raises(
-                IpfsException, match=f'Endpoint {ENDPOINT} did not serve a CAR for {SMALL_CID}'
-            ):
-                await client._http_gateway_fetch_bytes(ENDPOINT, SMALL_CID)
-
-    async def test_content_length_over_limit_is_rejected_with_endpoint(self) -> None:
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], max_content_size=len(SMALL_CAR) - 1)
-        with mock.patch.object(ClientSession, 'get', side_effect=[_FakeGetResponse(SMALL_CAR)]):
-            with pytest.raises(IpfsException, match=f'Endpoint {ENDPOINT} declared a CAR of'):
-                await client._http_gateway_fetch_bytes(ENDPOINT, SMALL_CID)
-
-    async def test_body_over_limit_is_rejected_with_endpoint(self) -> None:
-        response = _FakeGetResponse(SMALL_CAR, content_length=None)
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT], max_content_size=len(SMALL_CAR) - 1)
-        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
-            with pytest.raises(
-                IpfsException, match=f'Endpoint {ENDPOINT} sent a CAR exceeding the limit'
-            ):
-                await client._http_gateway_fetch_bytes(ENDPOINT, SMALL_CID)
-
-    async def test_non_car_content_type_is_rejected_with_endpoint(self) -> None:
-        response = _FakeGetResponse(SMALL_CONTENT, content_type='application/json')
-        client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
-        with mock.patch.object(ClientSession, 'get', side_effect=[response]):
-            with pytest.raises(IpfsException, match=f'Endpoint {ENDPOINT} did not serve a CAR'):
-                await client._http_gateway_fetch_bytes(ENDPOINT, SMALL_CID)
+        with mock.patch.object(ClientSession, 'get', side_effect=[_raw_response(RAW_CONTENT)]):
+            assert await client.fetch_bytes(f'ipfs://{ABC_CID}') == RAW_CONTENT
 
 
-class TestGatewayErrorTrailer:
-    async def test_truncated_car_error_names_endpoint_and_gateway_message(self) -> None:
+class TestIpfsFetchClientUnparseableCar:
+    async def test_gateway_error_instead_of_blocks_is_reported(self) -> None:
         client = IpfsFetchClient(ipfs_endpoints=[ENDPOINT])
         response = _FakeGetResponse(GATEWAY_ERROR_CAR)
         with mock.patch.object(ClientSession, 'get', side_effect=[response]):
-            with pytest.raises(IpfsException) as exc_info:
-                # The raw-CID path never asks for a CAR, so use a CID that does.
-                await client._http_gateway_fetch_bytes(ENDPOINT, SMALL_CID)
+            with pytest.raises(IpfsException, match='CAR verification failed') as exc_info:
+                # A raw CID would not be fetched as a CAR, so use a CID that is.
+                await client._http_gateway_fetch_bytes(ENDPOINT, CID.decode(SMALL_CID))
 
-        assert str(exc_info.value) == (
-            f'Endpoint {ENDPOINT} returned a truncated CAR for {SMALL_CID}: {GATEWAY_ERROR_MESSAGE}'
-        )
+        assert f'[Gateway Error: {GATEWAY_ERROR_MESSAGE}]' in str(exc_info.value)
 
-    async def test_decode_car_of_real_response_raises_truncated_car_error(self) -> None:
+    async def test_real_truncated_response_is_never_success(self) -> None:
         client = IpfsFetchClient(ipfs_endpoints=[])
-        with pytest.raises(IpfsException) as exc_info:
-            await client._decode_car(ENDPOINT, GATEWAY_ERROR_CID, GATEWAY_ERROR_CAR)
+        with pytest.raises(IpfsException, match='CAR verification failed') as exc_info:
+            await client._decode_car(CID.decode(GATEWAY_ERROR_CID), GATEWAY_ERROR_CAR)
 
-        assert str(exc_info.value) == (
-            f'Endpoint {ENDPOINT} returned a truncated CAR for {GATEWAY_ERROR_CID}: '
-            f'{GATEWAY_ERROR_MESSAGE}'
-        )
-        assert 'unsupported CID version' not in str(exc_info.value)
+        assert f'[Gateway Error: {GATEWAY_ERROR_MESSAGE}]' in str(exc_info.value)
 
-    async def test_rpc_node_truncated_car_names_endpoint(self) -> None:
-        endpoint = '/dns/node/tcp/5001'
-        client = IpfsFetchClient(ipfs_endpoints=[endpoint], retry_timeout=0)
-        rpc_client = _FakeIpfsRpcClient(dag_export=GATEWAY_ERROR_CAR)
-        with mock.patch('sw_utils.ipfs.ipfshttpclient.connect', return_value=rpc_client):
-            with pytest.raises(
-                IpfsException, match=f'Endpoint {endpoint} returned a truncated CAR'
-            ):
-                await client._ipfs_fetch_bytes(endpoint, GATEWAY_ERROR_CID)
-
-    async def test_falls_through_truncated_car_to_next_endpoint(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_falls_through_to_next_endpoint(self) -> None:
         client = IpfsFetchClient(ipfs_endpoints=['https://one', 'https://two'])
         with mock.patch.object(
             ClientSession,
@@ -504,14 +489,6 @@ class TestGatewayErrorTrailer:
             data = await client.fetch_bytes(SMALL_CID)
 
         assert data == SMALL_CONTENT
-        assert 'https://one returned a truncated CAR' in caplog.text
-
-    async def test_real_truncated_response_is_never_success_for_raw_cid_via_rpc(self) -> None:
-        client = IpfsFetchClient(ipfs_endpoints=['/dns/node/tcp/5001'], retry_timeout=0)
-        rpc_client = _FakeIpfsRpcClient(dag_export=GATEWAY_ERROR_CAR)
-        with mock.patch('sw_utils.ipfs.ipfshttpclient.connect', return_value=rpc_client):
-            with pytest.raises(IpfsException, match='Failed to fetch IPFS data'):
-                await client.fetch_bytes(GATEWAY_ERROR_CID)
 
 
 class _FakePostResponse:
