@@ -2,15 +2,20 @@ import json
 import random
 from functools import lru_cache
 from pathlib import Path
+from typing import Callable
 
 import pytest
 from multiformats import CID, multihash
 
-from sw_utils.vendor.ipfs_unixfs import CarDecodeError, _build_dag, _build_leaf
-from sw_utils.vendor.ipfs_unixfs import (
-    _encode_dag_pb_node as _encode_dag_pb_node_under_test,
+from sw_utils.ipfs_unixfs import CarDecodeError, _build_dag, _build_leaf
+from sw_utils.ipfs_unixfs import _encode_dag_pb_node as _encode_dag_pb_node_under_test
+from sw_utils.ipfs_unixfs import (
+    _split_chunks,
+    compute_cid,
+    decode_car,
+    is_raw_cid,
+    verify_raw_block,
 )
-from sw_utils.vendor.ipfs_unixfs import _split_chunks, compute_cid, decode_car
 
 FIXTURES_DIR = Path(__file__).parent / 'fixtures'
 
@@ -20,6 +25,12 @@ SMALL_CONTENT = b'[{"a":"b"}]'
 
 CONFIG_CID = 'QmeCywDfupWC7jz5EDHsU5yEb2unAhn8iSGWBUEdrMjdMc'
 CONFIG_CAR = (FIXTURES_DIR / f'{CONFIG_CID}.car').read_bytes()
+
+# Real 200 response that Filebase gateways served for a raw CID with `?format=car`: a valid CARv1
+# header followed by a plain-text error instead of the block.
+GATEWAY_ERROR_CID = 'bafkreibibpxrwdfarrwshoupthutcvxp6dvxupkmn4hbgvjm3m5rka2or4'
+GATEWAY_ERROR_CAR = (FIXTURES_DIR / f'{GATEWAY_ERROR_CID}.gateway-error.car').read_bytes()
+GATEWAY_ERROR_MESSAGE = 'CAR stream truncated, response is incomplete'
 
 MAX_CONTENT_SIZE = 10 * 1024 * 1024
 
@@ -348,6 +359,99 @@ class TestMalformedInput:
 
         with pytest.raises(CarDecodeError, match='missing Type'):
             decode_car(str(root_cid), car, max_content_size=MAX_CONTENT_SIZE)
+
+
+class TestUnparseableCarData:
+    def test_real_gateway_error_response_is_reported_and_never_success(self) -> None:
+        with pytest.raises(CarDecodeError) as exc_info:
+            decode_car(GATEWAY_ERROR_CID, GATEWAY_ERROR_CAR, max_content_size=MAX_CONTENT_SIZE)
+
+        message = str(exc_info.value)
+        assert f'[Gateway Error: {GATEWAY_ERROR_MESSAGE}]' in message
+        assert 'at offset 59 after 0 valid sections' in message
+
+    def test_trailer_after_complete_car_still_fails(self) -> None:
+        car = SMALL_CAR + b'\n\n[Gateway Error: boom]'
+
+        with pytest.raises(
+            CarDecodeError, match=r'after 1 valid sections.*\[Gateway Error: boom\]'
+        ):
+            decode_car(SMALL_CID, car, max_content_size=MAX_CONTENT_SIZE)
+
+    def test_unparseable_header_reports_offset_zero(self) -> None:
+        with pytest.raises(CarDecodeError, match=r'at offset 0 after 0 valid sections.*boom'):
+            decode_car(SMALL_CID, b'[Gateway Error: boom]', max_content_size=MAX_CONTENT_SIZE)
+
+    def test_snippet_masks_non_printable_bytes(self) -> None:
+        car = GATEWAY_ERROR_CAR[:59] + b'\r\n\x1b[31mred\x1b[0m\x00\xff\x7f'
+
+        with pytest.raises(CarDecodeError) as exc_info:
+            decode_car(GATEWAY_ERROR_CID, car, max_content_size=MAX_CONTENT_SIZE)
+
+        message = str(exc_info.value)
+        assert message.isprintable()
+        assert 'data: \'...[31mred.[0m...\'' in message
+
+    def test_snippet_is_capped(self) -> None:
+        car = GATEWAY_ERROR_CAR[:59] + b'\n\n' + b'x' * 1000
+
+        with pytest.raises(CarDecodeError) as exc_info:
+            decode_car(GATEWAY_ERROR_CID, car, max_content_size=MAX_CONTENT_SIZE)
+
+        message = str(exc_info.value)
+        assert '..' + 'x' * 198 + "'" in message
+        assert 'x' * 199 not in message
+
+    def test_decoded_cid_is_accepted(self) -> None:
+        data = decode_car(CID.decode(SMALL_CID), SMALL_CAR, max_content_size=MAX_CONTENT_SIZE)
+
+        assert data == SMALL_CONTENT
+
+
+class TestRawBlock:
+    @pytest.mark.parametrize('content', [b'abc', b''])
+    def test_valid_block_is_returned(self, content: bytes) -> None:
+        cid, block = _raw_block(content)
+
+        assert verify_raw_block(cid, block) == content
+
+    @pytest.mark.parametrize(
+        'tamper',
+        [
+            lambda block: _flip_byte(block, 0),
+            lambda block: block[:-1],
+            lambda block: block + b'\x00',
+        ],
+        ids=['flipped', 'truncated', 'extended'],
+    )
+    def test_modified_block_raises(self, tamper: Callable[[bytes], bytes]) -> None:
+        cid, block = _raw_block(b'abc')
+
+        with pytest.raises(CarDecodeError, match='block hash mismatch'):
+            verify_raw_block(cid, tamper(block))
+
+    def test_uses_hash_function_of_cid(self) -> None:
+        cid = CID('base32', 1, 'raw', multihash.digest(b'abc', 'sha2-512'))
+
+        assert verify_raw_block(cid, b'abc') == b'abc'
+        with pytest.raises(CarDecodeError, match='block hash mismatch'):
+            verify_raw_block(cid, b'abd')
+
+    def test_non_raw_cid_raises(self) -> None:
+        with pytest.raises(CarDecodeError, match='not a raw CID'):
+            verify_raw_block(CID.decode(SMALL_CID), SMALL_CONTENT)
+
+    @pytest.mark.parametrize(
+        'cid, expected',
+        [
+            (CID.decode(GATEWAY_ERROR_CID), True),
+            (CID.decode(SMALL_CID), False),
+            (CID.decode(SMALL_CID).set(version=1), False),
+        ],
+        ids=['raw', 'dag-pb-v0', 'dag-pb-v1'],
+    )
+    def test_is_raw_cid(self, cid: CID, expected: bool) -> None:
+        assert is_raw_cid(cid) is expected
 
 
 class TestContentSizeLimit:
