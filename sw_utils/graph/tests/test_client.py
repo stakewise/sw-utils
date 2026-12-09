@@ -33,6 +33,26 @@ def _requests(client: GraphClient) -> list[GraphQLRequest]:
     return [c.args[0] for c in client.session.execute.await_args_list]
 
 
+class TestDisconnect:
+    async def test_session_not_initialized(self):
+        client = GraphClient(endpoint='https://graph')
+
+        with patch.object(client.gql_client, 'close_async', new_callable=AsyncMock) as close_mock:
+            await client.disconnect()
+
+        close_mock.assert_not_awaited()
+
+    async def test_closes_session_once(self):
+        client = _client()
+
+        with patch.object(client.gql_client, 'close_async', new_callable=AsyncMock) as close_mock:
+            await client.disconnect()
+            await client.disconnect()
+
+        close_mock.assert_awaited_once()
+        assert client.session is None
+
+
 class TestRunQuery:
     async def test_session_not_initialized(self):
         client = GraphClient(endpoint='https://graph')

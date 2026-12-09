@@ -32,7 +32,10 @@ class GraphClient:
         self.session = await self.gql_client.connect_async(reconnecting=False)
 
     async def disconnect(self) -> None:
+        if self.session is None:
+            return
         await self.gql_client.close_async()
+        self.session = None
 
     async def run_query(
         self, query: GraphQLRequest | DocumentNode, params: dict | None = None
