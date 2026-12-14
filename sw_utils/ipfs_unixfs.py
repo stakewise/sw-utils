@@ -9,6 +9,8 @@ code does not load on newer protobuf. dag-pb and UnixFS need only a handful of p
 so both directions are parsed/written here directly against the wire format, with no protobuf
 dependency at all.
 
+`verify_raw_block` checks a bare block (a gateway `?format=raw` response) against a raw-codec CID.
+
 `decode_car` only supports file content (UnixFS `File`/`Raw` nodes and raw leaves); directories,
 symlinks and HAMT shards are rejected. Output size is capped by `max_content_size`: UnixFS
 allows linking one block many times, so a small CAR can expand to an arbitrarily large output.
@@ -54,6 +56,11 @@ _UNIXFS_DATA_BLOCKSIZES_FIELD = 4
 
 # --- decode-side limits ---
 _MAX_DAG_DEPTH = 64
+
+# --- unparseable CAR data shown in errors ---
+_ERROR_SNIPPET_LENGTH = 200
+_PRINTABLE_ASCII_MIN = 0x20
+_PRINTABLE_ASCII_MAX = 0x7E
 
 # --- encode-side defaults (Kubo `ipfs add --cid-version 1`) ---
 _CHUNK_SIZE = 262144
@@ -104,8 +111,8 @@ class _Node:
     content_size: int
 
 
-def decode_car(cid: str, car: bytes, *, max_content_size: int) -> bytes:
-    root_cid = CID.decode(cid)
+def decode_car(cid: str | CID, car: bytes, *, max_content_size: int) -> bytes:
+    root_cid = CID.decode(cid) if isinstance(cid, str) else cid
     block_index = _index_car_blocks(car)
     root = _open_dag_pb_node(root_cid, block_index, depth=0)
     if isinstance(root, bytes):
@@ -119,6 +126,17 @@ def decode_car(cid: str, car: bytes, *, max_content_size: int) -> bytes:
         )
 
     return _walk_dag_pb_tree(root, block_index, max_content_size)
+
+
+def is_raw_cid(cid: CID) -> bool:
+    return cid.codec.code == _RAW_CODEC
+
+
+def verify_raw_block(cid: CID, block: bytes) -> bytes:
+    if not is_raw_cid(cid):
+        raise CarDecodeError(f'not a raw CID: {cid}')
+    _check_block_hash(cid, block)
+    return block
 
 
 def _decode_binary_cid(buf: bytes, pos: int) -> tuple[CID, int]:
@@ -141,27 +159,55 @@ def _decode_binary_cid(buf: bytes, pos: int) -> tuple[CID, int]:
 
 
 def _index_car_blocks(car: bytes) -> dict[bytes, bytes]:
+    # Header contents (version, roots) are ignored: roots are untrusted, we only walk from
+    # the requested CID.
+    index: dict[bytes, bytes] = {}
+    pos = 0
+    valid_sections = 0
+    try:
+        pos = _read_car_header_end(car)
+        while pos < len(car):
+            cid, block_start, section_end = _read_car_section(car, pos)
+            digest = bytes(cid.digest)
+            if digest not in index:  # keep the first block for a duplicated CID
+                index[digest] = car[block_start:section_end]
+            pos = section_end
+            valid_sections += 1
+    except CarDecodeError as e:
+        # Gateways that fail mid-stream may append a plain-text error to a 200 response;
+        # showing the unparseable bytes makes that visible in logs.
+        raise CarDecodeError(
+            f'{e} at offset {pos} after {valid_sections} valid sections; '
+            f'data: {_printable_snippet(car, pos)!r}'
+        ) from e
+
+    return index
+
+
+def _read_car_header_end(car: bytes) -> int:
     header_length, pos = _read_varint(car, 0)
     pos += header_length
     if pos > len(car):
         raise CarDecodeError('truncated CAR header')
+    return pos
 
-    # Header contents (version, roots) are ignored: roots are untrusted, we only walk from
-    # the requested CID.
-    index: dict[bytes, bytes] = {}
-    while pos < len(car):
-        section_length, section_start = _read_varint(car, pos)
-        section_end = section_start + section_length
-        if section_length <= 0 or section_end > len(car):
-            raise CarDecodeError('truncated CAR section')
 
-        cid, block_start = _decode_binary_cid(car, section_start)
-        digest = bytes(cid.digest)
-        if digest not in index:  # keep the first block for a duplicated CID
-            index[digest] = car[block_start:section_end]
-        pos = section_end
+def _read_car_section(car: bytes, pos: int) -> tuple[CID, int, int]:
+    section_length, section_start = _read_varint(car, pos)
+    section_end = section_start + section_length
+    if section_length <= 0 or section_end > len(car):
+        raise CarDecodeError('truncated CAR section')
 
-    return index
+    cid, block_start = _decode_binary_cid(car, section_start)
+    return cid, block_start, section_end
+
+
+def _printable_snippet(data: bytes, pos: int) -> str:
+    # Non-printable bytes are masked so untrusted data cannot inject control characters into logs.
+    return ''.join(
+        chr(byte) if _PRINTABLE_ASCII_MIN <= byte <= _PRINTABLE_ASCII_MAX else '.'
+        for byte in data[pos : pos + _ERROR_SNIPPET_LENGTH]
+    )
 
 
 def _get_verified_block(cid: CID, block_index: dict[bytes, bytes]) -> bytes:
@@ -171,9 +217,13 @@ def _get_verified_block(cid: CID, block_index: dict[bytes, bytes]) -> bytes:
     block = block_index.get(bytes(cid.digest))
     if block is None:
         raise CarDecodeError(f'block {cid} not found in CAR')
+    _check_block_hash(cid, block)
+    return block
+
+
+def _check_block_hash(cid: CID, block: bytes) -> None:
     if cid.hashfun.digest(block) != cid.digest:
         raise CarDecodeError(f'block hash mismatch for {cid}')
-    return block
 
 
 def _parse_dag_pb_link_hash(data: bytes) -> bytes:
@@ -229,7 +279,7 @@ def _parse_unixfs_data(data: bytes) -> _UnixFsData:
 
 
 def _open_dag_pb_node(cid: CID, block_index: dict[bytes, bytes], depth: int) -> bytes | _DagPbFrame:
-    if cid.codec.code == _RAW_CODEC:
+    if is_raw_cid(cid):
         return _get_verified_block(cid, block_index)
     if cid.codec.code != _DAG_PB_CODEC:
         raise CarDecodeError(f'unsupported codec {cid.codec.name} for {cid}')
